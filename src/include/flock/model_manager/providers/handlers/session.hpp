@@ -10,6 +10,7 @@
 #include "wasm_http.hpp"
 #include <nlohmann/json.hpp>
 #else
+#include "curl_util.hpp"
 #include <curl/curl.h>
 #include <mutex>
 #endif
@@ -87,7 +88,6 @@ inline Session::Session(const std::string& provider, bool throw_exception)
     : provider_(provider), throw_exception_(throw_exception) {
 #ifndef __EMSCRIPTEN__
     initCurl();
-    ignoreSSL();
 #endif
 }
 
@@ -221,6 +221,10 @@ inline void Session::initCurl() {
         throw std::runtime_error("curl cannot initialize");
     }
     curl_easy_setopt(curl_, CURLOPT_NOSIGNAL, 1);
+    // Trust anchors from FLOCK_CA_BUNDLE if the caller supplied them; verification stays on
+    // unless FLOCK_INSECURE=1. This constructor used to call ignoreSSL() unconditionally,
+    // which sent every non-async provider request without checking the certificate.
+    flock::ApplyTlsOptions(curl_);
 }
 #endif
 
