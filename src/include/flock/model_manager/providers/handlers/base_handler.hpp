@@ -1,5 +1,6 @@
 #pragma once
 
+#include "curl_util.hpp"
 #include "flock/core/common.hpp"
 #include "flock/metrics/manager.hpp"
 #include "flock/model_manager/providers/handlers/handler.hpp"
@@ -144,6 +145,9 @@ protected:
             std::string payload;
             curl_mime* mime_form = nullptr;
             std::string temp_file_path;
+            struct curl_slist* headers = nullptr;
+            CURLcode result = CURLE_OK;
+            char error_buffer[CURL_ERROR_SIZE] = {'\0'};
             bool is_temp_file;
         };
         std::vector<CurlRequestData> requests(jsons.size());
@@ -165,6 +169,8 @@ protected:
         for (size_t i = 0; i < jsons.size(); ++i) {
             requests[i].easy = curl_easy_init();
             curl_easy_setopt(requests[i].easy, CURLOPT_URL, url.c_str());
+            curl_easy_setopt(requests[i].easy, CURLOPT_ERRORBUFFER, requests[i].error_buffer);
+            ApplyTlsOptions(requests[i].easy);
 
             if (is_transcription) {
                 // Handle transcription requests (multipart/form-data)
@@ -206,7 +212,7 @@ protected:
                 curl_easy_setopt(requests[i].easy, CURLOPT_MIMEPOST, requests[i].mime_form);
 
                 // Set headers
-                struct curl_slist* headers = nullptr;
+                struct curl_slist*& headers = requests[i].headers;
                 headers = curl_slist_append(headers, "Expect:");
                 for (const auto& h: getExtraHeaders()) {
                     headers = curl_slist_append(headers, h.c_str());
@@ -215,7 +221,7 @@ protected:
             } else {
                 // Handle JSON requests (completions/embeddings)
                 requests[i].payload = jsons[i].dump();
-                struct curl_slist* headers = nullptr;
+                struct curl_slist*& headers = requests[i].headers;
                 headers = curl_slist_append(headers, "Content-Type: application/json");
                 for (const auto& h: getExtraHeaders()) {
                     headers = curl_slist_append(headers, h.c_str());
@@ -249,6 +255,22 @@ protected:
         auto api_end = std::chrono::high_resolution_clock::now();
         double api_duration_ms = std::chrono::duration<double, std::milli>(api_end - api_start).count();
 
+        // Each transfer's CURLcode is reported once by the multi handle. Reading it is the
+        // difference between "the provider sent nothing" and "TLS could not be verified".
+        std::map<CURL*, CURLcode> transfer_results;
+        int messages_left = 0;
+        while (CURLMsg* message = curl_multi_info_read(multi_handle, &messages_left)) {
+            if (message->msg == CURLMSG_DONE) {
+                transfer_results[message->easy_handle] = message->data.result;
+            }
+        }
+        for (auto& request: requests) {
+            auto found = transfer_results.find(request.easy);
+            if (found != transfer_results.end()) {
+                request.result = found->second;
+            }
+        }
+
         int64_t batch_input_tokens = 0;
         int64_t batch_output_tokens = 0;
 
@@ -263,7 +285,8 @@ protected:
             curl_easy_getinfo(requests[i].easy, CURLINFO_RESPONSE_CODE, &http_code);
 
             if (requests[i].response.empty()) {
-                trigger_error("Empty response from provider (HTTP " + std::to_string(http_code) + ", URL: " + url + ")");
+                trigger_error("Empty response from provider (HTTP " + std::to_string(http_code) + ", URL: " + url + ")" +
+                              DescribeCurlError(requests[i].result, requests[i].error_buffer));
             } else if (isJson(requests[i].response)) {
                 try {
                     nlohmann::json parsed = nlohmann::json::parse(requests[i].response);
@@ -284,7 +307,8 @@ protected:
                     trigger_error(std::string("Response processing error: ") + e.what());
                 }
             } else {
-                trigger_error("Invalid JSON response (HTTP " + std::to_string(http_code) + ", URL: " + url + "): " + requests[i].response);
+                trigger_error("Invalid JSON response (HTTP " + std::to_string(http_code) + ", URL: " + url + "): " +
+                              requests[i].response + DescribeCurlError(requests[i].result, requests[i].error_buffer));
             }
 
             // Clean up mime form for transcriptions
@@ -293,6 +317,9 @@ protected:
             }
             curl_multi_remove_handle(multi_handle, requests[i].easy);
             curl_easy_cleanup(requests[i].easy);
+            if (requests[i].headers != nullptr) {
+                curl_slist_free_all(requests[i].headers);
+            }
         }
 
         if (!is_transcription) {
@@ -347,6 +374,9 @@ protected:
             std::string response;
             CURL* easy = nullptr;
             std::string payload;
+            struct curl_slist* headers = nullptr;
+            CURLcode result = CURLE_OK;
+            char error_buffer[CURL_ERROR_SIZE] = {'\0'};
         };
         std::vector<CurlRequestData> requests(jsons.size());
         CURLM* multi_handle = curl_multi_init();
@@ -355,8 +385,10 @@ protected:
         for (size_t i = 0; i < jsons.size(); ++i) {
             requests[i].easy = curl_easy_init();
             curl_easy_setopt(requests[i].easy, CURLOPT_URL, url.c_str());
+            curl_easy_setopt(requests[i].easy, CURLOPT_ERRORBUFFER, requests[i].error_buffer);
+            ApplyTlsOptions(requests[i].easy);
             requests[i].payload = jsons[i].dump();
-            struct curl_slist* headers = nullptr;
+            struct curl_slist*& headers = requests[i].headers;
             headers = curl_slist_append(headers, "Content-Type: application/json");
             for (const auto& h: getExtraHeaders()) {
                 headers = curl_slist_append(headers, h.c_str());
@@ -389,6 +421,20 @@ protected:
         auto api_end = std::chrono::high_resolution_clock::now();
         double api_duration_ms = std::chrono::duration<double, std::milli>(api_end - api_start).count();
 
+        std::map<CURL*, CURLcode> transfer_results;
+        int messages_left = 0;
+        while (CURLMsg* message = curl_multi_info_read(multi_handle, &messages_left)) {
+            if (message->msg == CURLMSG_DONE) {
+                transfer_results[message->easy_handle] = message->data.result;
+            }
+        }
+        for (auto& request: requests) {
+            auto found = transfer_results.find(request.easy);
+            if (found != transfer_results.end()) {
+                request.result = found->second;
+            }
+        }
+
         int64_t batch_input_tokens = 0;
         int64_t batch_output_tokens = 0;
         std::vector<nlohmann::json> results(jsons.size());
@@ -398,7 +444,8 @@ protected:
             curl_easy_getinfo(requests[i].easy, CURLINFO_RESPONSE_CODE, &http_code);
 
             if (requests[i].response.empty()) {
-                trigger_error("Empty streaming response from provider (HTTP " + std::to_string(http_code) + ", URL: " + url + ")");
+                trigger_error("Empty streaming response from provider (HTTP " + std::to_string(http_code) + ", URL: " + url + ")" +
+                              DescribeCurlError(requests[i].result, requests[i].error_buffer));
             } else {
                 auto reconstructed = ReconstructFromStreamedChunks(requests[i].response);
                 if (reconstructed.is_null()) {
@@ -430,7 +477,11 @@ protected:
                     }
                 }
             }
+            curl_multi_remove_handle(multi_handle, requests[i].easy);
             curl_easy_cleanup(requests[i].easy);
+            if (requests[i].headers != nullptr) {
+                curl_slist_free_all(requests[i].headers);
+            }
         }
 
         MetricsManager::UpdateTokens(batch_input_tokens, batch_output_tokens);

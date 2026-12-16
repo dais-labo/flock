@@ -39,6 +39,29 @@ DuckDB-WASM in the browser has constraints that do not apply to native DuckDB:
 
 For production browser apps, prefer a backend that holds API keys and exposes a controlled SQL or API surface.
 
+## TLS trust
+
+Flock ships its own curl, and the CA bundle path compiled into that build is not present on every
+host. When it is missing, HTTPS fails before the request is sent and Flock reports:
+
+```
+Invalid Error: [ModelProvider] Empty response from provider (HTTP 0, URL: https://router.huggingface.co/v1/systemone)
+               (curl 77): Problem with the SSL CA cert (path? access rights?): error setting certificate file:
+               /etc/pki/tls/certs/ca-bundle.crt - no usable CA bundle in this build; set FLOCK_CA_BUNDLE to a
+               CA file such as /etc/ssl/certs/ca-certificates.crt
+```
+
+Point curl at a bundle that exists on the machine:
+
+```bash
+export FLOCK_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt   # Debian/Ubuntu
+export FLOCK_CA_BUNDLE=/etc/pki/tls/certs/ca-bundle.crt     # RHEL/Fedora
+```
+
+`CURL_CA_BUNDLE` is read as well. Certificate verification is on for every request; set
+`FLOCK_INSECURE=1` only to talk to a local proxy or a self-signed test server, which turns
+verification off.
+
 ## Build from source
 
 To build Flock locally (including WASM artifacts) or contribute to the project, see the [Developer Guide](/developer-guide) or run `./scripts/build_and_run.sh` from the [GitHub repository](https://github.com/dais-labo/flock).
